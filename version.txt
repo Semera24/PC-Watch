@@ -1,0 +1,5 @@
+VSVersionInfo(ffi=FixedFileInfo(filevers=(1, 0, 0, 0), prodvers=(1, 0, 0, 0)),
+  kids=[StringFileInfo([StringTable('040904B0', [
+    StringStruct('FileDescription', 'PC Watch: see, clean and control this PC'), StringStruct('ProductName', 'PC Watch'),
+    StringStruct('FileVersion', '1.0.0'), StringStruct('ProductVersion', '1.0.0'), StringStruct('OriginalFilename', 'PC Watch.exe')])]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])])

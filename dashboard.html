@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PC Watch</title>
+<link rel="icon" href="/icon.ico">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<nav id="tabs" aria-label="Tools"><h1><img src="/icon.ico" alt="" width="30" height="30">PC Watch</h1></nav>
+<div id="page">
+<header><span id="updated" role="status">Connecting…</span>
+<label><input type="checkbox" id="autostart"> Start with Windows</label>
+<button id="rescan">Check again now</button><button id="quit">Stop monitoring</button></header>
+<main>
+<h2 id="title"></h2>
+<section id="home" hidden></section>
+<section id="clean" hidden></section>
+<section id="boost" hidden></section>
+<section id="uninstall" hidden></section>
+<section id="map" hidden></section>
+<section id="overview">
+  <div id="status" class="wait">First check is running. This can take a minute or two.</div>
+  <div id="problems"></div>
+  <h3>Things to look at</h3><div id="findings"></div>
+  <details id="trustedBox" hidden><summary>Items you marked as trusted</summary><div id="trusted"></div></details>
+  <h3>Windows protection</h3><div id="facts"></div>
+</section>
+<section id="list" hidden>
+  <div id="meters" hidden></div>
+  <p class="note" id="note"></p>
+  <div class="tools"><input type="search" id="search" placeholder="Search" aria-label="Search"><label id="groupBox">Group by <select id="group"></select></label><button id="openAll">Open all</button><button id="closeAll">Close all</button><label id="onlyBox">Show <select id="only"></select></label><span id="count" class="path"></span><button id="clearLog" class="danger">Delete all entries</button></div>
+  <div class="wrap"><table><thead id="head"></thead><tbody id="rows"></tbody></table></div>
+</section>
+<section id="files" hidden>
+  <p class="note">Finds files over 100 MB, and files over 1 MB that are exact copies of each other. Copies inside program folders and code projects are left out, because removing them breaks things. Nothing is removed unless you choose it.</p>
+  <div class="tools"><label>Search in <select id="place"></select></label><button id="find" class="main">Find files</button><button id="findStop">Stop search</button>
+    <label>Show <select id="fileKind"><option value="large">Large files</option><option value="dup">Duplicate files</option></select></label><input type="search" id="fileSearch" placeholder="Search" aria-label="Search files"></div>
+  <p id="findState" role="status" class="note"></p><div id="fileSay" role="status" hidden></div>
+  <div class="wrap"><table><thead id="fileHead"></thead><tbody id="fileRows"></tbody></table></div>
+</section>
+</main></div>
+<dialog id="panel" aria-labelledby="panelName"><div id="say" role="status" hidden></div><div id="panelBody"></div><div class="rowbtn"><button id="panelClose">Close</button></div></dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+if (location.hash.length > 1) { sessionStorage.token = location.hash.slice(1); history.replaceState(null, "", "/"); }
+let state = null, tab = "home", stopped = false;
+
+// Everything from the PC is inserted as text, never as HTML.
+function el(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.flat().filter(k => k !== null && k !== undefined));
+  return e;
+}
+async function api(path, body) {
+  const r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-Token": sessionStorage.token || ""}, body: body && JSON.stringify(body)});
+  if (r.status === 403) throw new Error("This window is out of date. Close it and open PC Watch again.");
+  if (!r.ok) throw new Error("PC Watch returned an error.");
+  return r.json();
+}
+const signer = x => x.status === "Valid" ? el("span", {}, x.publisher || "Signed")
+  : x.status === "NotSigned" ? el("span", {className: "tag check"}, "Not signed")
+  : x.status === "Unknown" || x.status === "UnknownError" ? el("span", {className: "path"}, "Could not check")
+  : el("span", {className: "tag high"}, "Bad signature");
+const named = x => el("div", {}, el("strong", {}, x.name || "Unknown"), x.blocked ? el("span", {className: "tag check"}, "Network blocked") : null, el("div", {className: "path"}, x.path || "Path hidden by Windows"));
+const what = x => el("div", {}, x.purpose, x.note ? el("div", {className: "mynote"}, x.note) : null);
+const act = x => x.id && state.items[x.id] ? el("button", {onclick: () => openPanel(x.id)}, "Actions") : null;
+const warnings = () => state.findings.filter(f => !f.trusted && f.level === "high").length;
+const gb = n => n > 0 && n < 2 ** 20 ? "Under 1 MB" : n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1) + " GB" : Math.round(n / 2 ** 20) + " MB";
+const stateTag = x => el("div", {}, el("span", {className: "tag " + ({"Window open": "good", Paused: "check", "In background": "plain"}[x.state] || "")}, x.state), x.needed ? el("div", {className: "path"}, "Only when needed") : null);
+const appCell = x => el("div", {}, el("strong", {}, x.title), x.blocked ? el("span", {className: "tag check"}, "Network blocked") : null, el("div", {className: "path oneline", title: x.path}, x.path || "Path hidden by Windows"));
+function appButtons(x) {
+  const quick = [["run", "Run"], ["resume", "Resume"], ["pause", "Pause"], ["restart", "Restart"], ["end", "Stop"]].filter(([a]) => !x.can[a]);
+  return el("div", {}, ...quick.map(([a, label]) => { const b = el("button", {onclick: () => openPanel(x.id, a)}, label); b.dataset.focus = a + x.id; b.setAttribute("aria-label", `${label} ${x.title}`); return b; }), el("button", {onclick: () => openPanel(x.id)}, "More"));
+}
+const items = ids => ids.map(i => state.items[i]);
+
+const TABS = {
+  programs: {label: "Apps and memory", note: "Click a column title to sort. RAM is what an app uses now. Reserved memory is what it has asked Windows for, and the PC shows errors when that runs out. \"In background\" means it runs without a window.",
+    rows: () => items(state.programs), sort: ["RAM", -1], ungrouped: true,
+    show: {"Running apps": p => p.running, "In background, not Windows": p => p.state === "In background" && !["Part of Windows", "Details hidden by Windows"].includes(p.category), "Window open": p => p.state === "Window open", Paused: p => p.state === "Paused",
+      "Only when needed": p => p.needed, "Not running": p => !p.running, "Not signed": p => p.status === "NotSigned", Everything: () => true},
+    groups: {"Kind of program": p => p.category, State: p => p.state, "Made by": madeBy, "Started by": p => p.parent || "Unknown"},
+    cols: {App: appCell, "What it is for": what, State: stateTag, RAM: p => p.running ? gb(p.ram) : "", Reserved: p => p.running ? gb(p.commit) : "", CPU: p => p.running ? Math.round(p.cpu) + "%" : "", "": appButtons},
+    by: {App: p => p.title, "What it is for": p => p.purpose, State: p => p.state, RAM: p => p.ram, Reserved: p => p.commit, CPU: p => p.cpu}, num: ["RAM", "Reserved", "CPU"]},
+  overview: {label: "Security"},
+  network: {label: "Internet connections", note: "Which programs are talking to which addresses right now. Site names appear when Windows still remembers them.",
+    rows: () => state.conns.filter(c => c.state !== "Listen"), show: {Everything: () => true, "Internet only": c => c.public},
+    by: {Program: c => c.name, "What it is for": c => c.purpose, "Made by": madeBy, "Connected to": c => c.host || c.raddr, "Kind of traffic": c => c.use},
+    groups: {Program: c => c.name, "Kind of program": c => c.category, "Connected to": c => c.host || c.raddr, "Made by": madeBy},
+    cols: {Program: named, "What it is for": what, "Made by": signer, "Connected to": c => el("div", {}, c.host || c.raddr, el("div", {className: "path"}, `${c.raddr} port ${c.rport}`)),
+      "Kind of traffic": c => el("div", {}, c.use, el("div", {className: "path"}, c.public ? "Internet" : "This PC or local network")), "": act}},
+  ports: {label: "Open ports", note: "Programs waiting for incoming connections. Windows Firewall may still block other devices from reaching them.",
+    rows: () => state.conns.filter(c => c.state === "Listen"), show: {Everything: () => true, "Reachable from other devices": c => c.exposed},
+    by: {Program: c => c.name, "What it is for": c => c.purpose, "Made by": madeBy, Port: c => c.lport, "Reachable from": c => String(c.exposed)},
+    groups: {Program: c => c.name, "Kind of program": c => c.category, "Reachable from": c => c.exposed ? "Other devices, if the firewall allows it" : "This PC only"},
+    cols: {Program: named, "What it is for": what, "Made by": signer, Port: c => el("div", {}, String(c.lport), el("div", {className: "path"}, c.use)), "Reachable from": c => c.exposed ? "Network, if the firewall allows it" : "This PC only", "": act}},
+  startup: {label: "Auto-start", note: "Programs, services and scheduled tasks that can start without you. Services and tasks signed as part of Windows are left out.",
+    rows: () => items(state.startup), show: {Everything: () => true, "Turned on": s => s.enabled, "Turned off": s => !s.enabled},
+    by: {Name: x => x.name, "What it is for": x => x.purpose, "Made by": madeBy, "Starts by itself": x => x.enabled ? "On" : "Off", Where: x => x.where},
+    groups: {Type: s => s.kind, "Kind of program": s => s.category, "Made by": madeBy, "On or off": s => s.enabled ? "On" : "Off"},
+    cols: {Name: named, "What it is for": what, "Made by": signer, "Starts by itself": s => el("span", {className: "tag " + (s.enabled ? "good" : "check")}, s.enabled ? "On" : "Off"), Where: s => el("span", {className: "path"}, s.where), "": act}},
+  files: {label: "Large and duplicate files"},
+  activity: {label: "Activity log", note: "Things that appeared for the first time since you started using PC Watch, and the actions you took. Newest first.",
+    rows: () => state.events, by: {Time: e => e.time, What: e => e.kind, Details: e => e.text}, sort: ["Time", -1],
+    groups: {"What happened": e => e.kind, Day: e => e.time.slice(0, 10)},
+    cols: {Time: e => e.time, What: e => e.kind, Details: e => el("div", {}, e.text, el("div", {className: "path"}, e.detail)),
+      "": e => el("button", {onclick: async () => { try { await api("/api/events/delete", {id: e.id}); } catch (x) { fail(x); } refresh(); }}, "Delete")}},
+};
+function madeBy(x) { return x.status === "Valid" ? x.publisher || "Signed" : x.status === "NotSigned" ? "Not signed" : "Could not check"; }
+
+// ---- the Actions panel ----
+const DO = {
+  open: ["Open folder", "Shows the file in File Explorer. It does not run it."],
+  scan: ["Scan with Defender", "Checks this one file for malware. It can take a minute."],
+  run: ["Run", "Starts this app."],
+  resume: ["Resume", "Lets it continue where it stopped."],
+  pause: ["Pause", "Freezes it so it uses no processor time. It keeps its memory, so use Stop to free RAM.", "Pause it? It will not respond until you resume it, and calls, downloads or transfers in it may fail."],
+  restart: ["Restart", "Stops it and starts it again. This also frees memory it was holding.", "Restart it? Any work not saved in this app will be lost."],
+  end: ["Stop", "Closes it now and frees its memory.", "Stop it? Any work not saved in this app will be lost."],
+  needed_on: ["Only when I need it", "Turns off its auto-start, and closes it about 2 minutes after you close its window, unless it is transferring something.", "Use this only for apps that do not need to work in the background. PC Watch must be running for this to work."],
+  needed_off: ["Allow in background", "Stops closing it for you. Its auto-start stays off until you turn it on."],
+  block: ["Block network", "Stops it from using the internet and local network. Asks for administrator approval.", "Block it from the network? Parts of it may stop working until you allow it again."],
+  unblock: ["Allow network again", "Removes the block made by PC Watch. Asks for administrator approval."],
+  startup_off: ["Turn off auto-start", "It stays installed but no longer starts by itself.", "Stop it from starting by itself? You can turn it back on here."],
+  startup_on: ["Turn on auto-start", "It will start by itself again."],
+  recycle: ["Move to Recycle Bin", "Removes this file. You can restore it from the Recycle Bin.", "Move this file to the Recycle Bin? Programs that need it will stop working."],
+  uninstall: ["Uninstall…", "Opens Uninstall, where you can remove the whole app."],
+};
+let panelId = null, busy = false;
+function say(text, good) { const s = $("say"); s.hidden = !text; s.className = good ? "good" : "check"; s.textContent = text || ""; }
+function openPanel(id, action) {
+  panelId = id; say(""); const direct = action && !DO[action][2];
+  drawPanel(direct ? undefined : action); $("panel").showModal();
+  if (direct) run(action); else if (action) { const c = document.querySelector(".do.check"); if (c) c.scrollIntoView({block: "center"}); }
+}
+function drawPanel(confirming) {
+  const x = state.items[panelId];
+  if (!x) { $("panelBody").replaceChildren(el("p", {}, "This item is gone. It has closed or was removed.")); return; }
+  const note = el("textarea", {id: "noteText", value: x.note, maxLength: 1000, placeholder: "For example: my work VPN, keep it"});
+  note.setAttribute("aria-label", "Your note");
+  const saveNote = async text => { try { const r = await api("/api/note", {id: x.id, text}); await refresh(true); drawPanel(); say(r.ok ? text.trim() ? "Note saved." : "Note deleted." : "Could not save the note.", r.ok); } catch (e) { say(e.message); } };
+  const usable = Object.keys(DO).filter(a => !x.can[a]), blocked = Object.keys(DO).filter(a => x.can[a] && !/^(Already|Not blocked|It is not running|It is already running|It is not paused|This is not an auto|It does not look)/.test(x.can[a]));
+  const line = a => {
+    const [label, help, ask] = DO[a];
+    if (confirming === a) return el("div", {className: "do check"}, el("div", {}, ask), el("button", {className: "danger", disabled: busy, onclick: () => run(a)}, "Yes, " + label.toLowerCase()), el("button", {onclick: () => drawPanel()}, "Cancel"));
+    return el("div", {className: "do"}, el("button", {disabled: busy, className: a === "recycle" || a === "end" ? "danger" : "", onclick: () => ask ? drawPanel(a) : run(a)}, label), el("div", {}, help));
+  };
+  $("panelBody").replaceChildren(el("h2", {id: "panelName"}, x.title || x.name), el("div", {}, x.purpose),
+    el("p", {className: "path"}, x.path || "Path hidden by Windows"), el("div", {}, "Made by: ", signer(x)),
+    el("h3", {}, "Your note"), note,
+    el("div", {className: "rowbtn"}, el("button", {className: "main", onclick: () => saveNote(note.value)}, x.note ? "Save changes" : "Add note"), x.note ? el("button", {onclick: () => saveNote("")}, "Delete note") : null),
+    el("h3", {}, "Actions"), ...usable.map(line),
+    el("div", {className: "do"}, el("button", {onclick: () => window.open("https://www.bing.com/search?q=" + encodeURIComponent(x.name + " what is it"), "_blank", "noopener,noreferrer")}, "Search the web"), el("div", {}, "Sends only the name to Bing.")),
+    x.path ? el("div", {className: "do"}, el("button", {onclick: async () => { try { await navigator.clipboard.writeText(x.path); say("Path copied.", true); } catch { say("Could not copy the path."); } }}, "Copy path"), el("div", {}, "Copies where the file is.")) : null,
+    blocked.length ? el("details", {}, el("summary", {}, "Actions not available for this item"), ...blocked.map(a => el("p", {className: "note"}, el("strong", {}, DO[a][0] + ": "), x.can[a]))) : null);
+}
+async function run(a) {
+  if (a === "uninstall") { const x = state.items[panelId]; $("panel").close(); appSearch = (x.title || x.name).replace(/\.exe$/i, ""); go("uninstall"); return; }
+  busy = true; drawPanel(); say(a === "scan" ? "Scanning. This can take a minute…" : "Working…", true);
+  let r; try { r = await api("/api/action", {id: panelId, action: a}); } catch (e) { r = {ok: false, message: e.message}; }
+  busy = false; await refresh(true); drawPanel(); say(r.message, r.ok && !r.message.startsWith("WARNING"));
+}
+$("panelClose").onclick = () => $("panel").close();
+$("panel").onclose = () => { panelId = null; draw(); };
+
+function finding(f) {
+  const b = el("button", {onclick: async () => { b.disabled = true; try { await api("/api/trust", {key: f.key, trusted: !f.trusted}); } catch (e) { fail(e); } refresh(); }},
+    f.trusted ? "Stop trusting" : "I trust this");
+  const x = f.item && state.items[f.item];
+  return el("div", {className: "finding"}, el("span", {className: "tag " + f.level}, f.level === "high" ? "Warning" : "Check"),
+    el("div", {}, el("strong", {}, f.title), el("div", {}, f.subject), el("p", {}, f.why), f.path ? el("div", {className: "path"}, f.path) : null, x && x.note ? el("div", {className: "mynote"}, x.note) : null,
+      el("div", {className: "rowbtn"}, x ? el("button", {onclick: () => openPanel(x.id)}, "Actions") : null, b)));
+}
+function drawOverview() {
+  const open = state.findings.filter(f => !f.trusted), done = state.findings.filter(f => f.trusted);
+  const high = open.filter(f => f.level === "high").length, s = $("status");
+  const incomplete = state.problems.length ? "Some checks could not run. See below." : "";
+  if (!state.ready) { s.className = "wait"; s.replaceChildren("First check is running. This can take a minute or two."); }
+  else {
+    s.className = high ? "high" : open.length || incomplete ? "check" : "good";
+    s.replaceChildren(high ? `${high} warning${high > 1 ? "s" : ""} to look at now` : open.length ? `No warnings. ${open.length} item${open.length > 1 ? "s" : ""} to check when you have time` : "Nothing suspicious found by these checks",
+      el("small", {}, incomplete || "PC Watch looks for common signs of trouble. It works alongside your antivirus and does not replace it."));
+  }
+  $("problems").replaceChildren(...state.problems.map(p => el("p", {className: "note"}, "Could not check: " + p)));
+  $("findings").replaceChildren(...(open.length ? open.map(finding) : [el("div", {className: "empty"}, state.ready ? "Nothing here." : "Waiting for the first check.")]));
+  $("trustedBox").hidden = !done.length; $("trusted").replaceChildren(...done.map(finding));
+  const c = state.security, d = c.defender, na = "Could not check", yes = (v, a, b) => v === undefined || v === null ? na : v ? a : b;
+  const facts = [["Antivirus", c.av && c.av.length ? c.av.join(", ") : na], ["Real-time protection", yes(d && d.realtime, "On", "Off")],
+    ["Tamper protection", yes(d && d.tamper, "On", "Off")], ["Virus definitions", d ? (d.sigAge < 1 ? "Updated today" : `${d.sigAge} day(s) old`) : na],
+    ["Last quick scan", d ? d.quick || "Never recorded" : na], ["Last full scan", d ? d.full || "Never recorded" : na],
+    ["Firewall", c.firewall ? c.firewall.map(f => `${f.name}: ${f.on ? "on" : "off"}`).join(", ") : na], ["Remote Desktop", yes(c.rdp, "On", "Off")],
+    ["Threats in Defender history", c.threats ? String(c.threats.length) : na], ["Administrator accounts", c.admins ? c.admins.join(", ") : na]];
+  $("facts").replaceChildren(...(state.slowAt ? facts : []).map(([k, v]) => el("div", {}, el("span", {}, k), v)));
+}
+const chosen = {}, opened = new Set(), sorted = {}, shown = {};
+function sortRows(rows, f, way) {
+  return [...rows].sort((a, b) => { const x = f(a), y = f(b); return way * (typeof x === "number" ? x - y : String(x || "").localeCompare(String(y || ""))); });
+}
+function sortHead(name, by, way, pick, number) {
+  const on = name === by, b = el("button", {onclick: () => pick(on ? -way : number ? -1 : 1), title: "Sort by " + name}, name); b.dataset.focus = "sort" + name;
+  const th = el("th", {scope: "col"}, b); if (on) th.setAttribute("aria-sort", way > 0 ? "ascending" : "descending"); return th;
+}
+function meter(name, used, total) {
+  const share = total ? used / total * 100 : 0, fill = el("i"); fill.style.width = Math.min(100, share) + "%";
+  return el("div", {className: "meter"}, name, el("b", {}, `${gb(used)} of ${gb(total)}`), el("div", {className: "bar" + (share > 90 ? " full" : "")}, fill));
+}
+function drawMeters() {
+  const m = state.memory;
+  $("meters").replaceChildren(meter("RAM in use", m.ramUsed, m.ram), meter("Reserved memory", m.commitUsed, m.commit), ...state.disks.map(d => meter(`Disk ${d.name} used`, d.total - d.free, d.total)));
+}
+function countWarnings() {
+  const n = warnings(), s = document.querySelector("[data-tab=overview] .count");
+  s.hidden = !n; s.textContent = n; s.title = n + " to look at";
+}
+function cells(t, r) { return el("tr", {}, ...Object.entries(t.cols).map(([c, f]) => el("td", {className: c === "What it is for" ? "what" : c === "" ? "act" : (t.num || []).includes(c) ? "num" : ""}, f(r)))); }
+function drawList() {
+  const focus = document.activeElement && document.activeElement.dataset.focus;
+  const t = TABS[tab], q = $("search").value.toLowerCase();
+  $("note").textContent = t.note; $("onlyBox").hidden = !t.show; $("meters").hidden = tab !== "programs"; if (tab === "programs") drawMeters(); $("clearLog").hidden = tab !== "activity";
+  let rows = t.rows();
+  if ($("only").dataset.tab !== tab) { $("only").replaceChildren(...Object.keys(t.show || {}).map(n => el("option", {value: n}, n))); $("only").dataset.tab = tab; if (shown[tab]) $("only").value = shown[tab]; }
+  if (t.show && !(q && tab === "programs")) rows = rows.filter(t.show[$("only").value]);
+  const text = r => Object.entries(r).filter(([k]) => k !== "can" && k !== "id").map(e => e[1]).join(" ").toLowerCase();
+  if (q) rows = rows.filter(r => text(r).includes(q));
+  const [sortBy, way] = sorted[tab] ?? t.sort ?? [Object.keys(t.cols)[0], 1];
+  rows = sortRows(rows, t.by[sortBy], way);
+  $("count").textContent = `${rows.length} shown`;
+  const names = Object.keys(t.groups), pick = chosen[tab] ?? (t.ungrouped ? "none" : names[0]), width = Object.keys(t.cols).length;
+  if ($("group").dataset.tab !== tab) {
+    $("group").replaceChildren(...names.map(n => el("option", {value: n}, n)), el("option", {value: "none"}, "No groups")); $("group").dataset.tab = tab;
+  }
+  $("group").value = pick; $("openAll").hidden = $("closeAll").hidden = pick === "none";
+  $("head").replaceChildren(el("tr", {}, ...Object.keys(t.cols).map(c => c ? sortHead(c, sortBy, way, d => { sorted[tab] = [c, d]; draw(); }, (t.num || []).includes(c)) : el("th", {scope: "col"}, tab === "activity" ? "" : "Actions"))));
+  const out = []; groupKeys = [];
+  if (!rows.length) out.push(el("tr", {}, el("td", {colSpan: width, className: "empty"}, state.ready ? "Nothing to show." : "Waiting for the first check.")));
+  else if (pick === "none") out.push(...rows.map(r => cells(t, r)));
+  else {
+    const map = new Map();
+    for (const r of rows) { const g = t.groups[pick](r) || "Unknown"; map.has(g) ? map.get(g).push(r) : map.set(g, [r]); }
+    for (const [g, list] of map) {
+      const key = `${tab}|${pick}|${g}`, isOpen = !!q || opened.has(key); groupKeys.push(key);
+      const same = list.every(r => r.purpose && r.purpose === list[0].purpose) ? list[0].purpose : "";
+      const b = el("button", {onclick: () => { opened.has(key) ? opened.delete(key) : opened.add(key); draw(); }}, g, el("small", {}, `${list.length} item${list.length > 1 ? "s" : ""}${tab === "programs" ? ", " + gb(list.reduce((n, p) => n + p.ram, 0)) + " RAM" : ""}${same ? ". " + same : ""}`));
+      b.setAttribute("aria-expanded", isOpen); b.dataset.focus = key;
+      out.push(el("tr", {className: "group"}, el("td", {colSpan: width}, b)));
+      if (isOpen) out.push(...list.map(r => cells(t, r)));
+    }
+  }
+  $("rows").replaceChildren(...out);
+  if (focus) { const f = [...$("list").querySelectorAll("[data-focus]")].find(e => e.dataset.focus === focus); if (f) f.focus(); }
+}
+let groupKeys = [];
+$("group").onchange = () => { chosen[tab] = $("group").value; draw(); };
+$("openAll").onclick = () => { groupKeys.forEach(k => opened.add(k)); draw(); };
+$("closeAll").onclick = () => { $("search").value = ""; groupKeys.forEach(k => opened.delete(k)); draw(); };
+$("clearLog").onclick = async () => { if (!confirm("Delete every entry in the activity log? This cannot be undone.")) return; try { await api("/api/events/delete", {all: true}); } catch (e) { fail(e); } refresh(); };
+function draw() {
+  const section = TOOLS[tab] || tab === "overview" || tab === "files" ? tab : "list";
+  for (const s of document.querySelectorAll("main > section")) s.hidden = s.id !== section;
+  for (const b of document.querySelectorAll("[data-tab]")) b.dataset.tab === tab ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current");
+  $("title").textContent = tab === "home" ? "Your PC at a glance" : (TOOLS[tab] || TABS[tab]).label;
+  if (!state) return;
+  if (TOOLS[tab]) keepFocus($(tab), TOOLS[tab].draw);
+  else if (tab === "overview") drawOverview();
+  else if (tab === "files") { if (!fileState || fileState.running) drawFiles(); }
+  else drawList();
+  countWarnings();
+}
+function fail(e) {
+  $("updated").textContent = e instanceof TypeError ? "Not connected. PC Watch has stopped, so nothing is being monitored." : e.message;
+}
+async function refresh(quiet) {
+  if (stopped) return;
+  try {
+    state = await api("/api/state");
+    const age = Math.round(state.now - state.fastAt);
+    $("updated").textContent = !state.fastAt ? "First check is running…" : age > 90 ? `Warning: last successful check was ${age} seconds ago` : `Monitoring. Last check ${age} seconds ago`;
+    $("autostart").checked = state.autostart;
+    if (!quiet && !$("panel").open && !String(getSelection())) TOOLS[tab] && tab !== "home" && tab !== "boost" ? countWarnings() : draw();   // do not disturb text being copied
+  } catch (e) { fail(e); }
+}
+$("search").oninput = draw;
+$("only").onchange = () => { shown[tab] = $("only").value; draw(); };
+
+// ---- large and duplicate files ----
+let fileState = null, fileSort = ["Size", -1], asking = "";
+function fileSay(text, good) { const s = $("fileSay"); s.hidden = !text; s.className = good ? "good" : "check"; s.textContent = text || ""; }
+async function loadFiles() { try { fileState = await api("/api/files"); if (tab === "files" && !String(getSelection())) drawFiles(); } catch (e) { fail(e); } }
+async function fileAct(action, id) {
+  asking = ""; fileSay("Working…", true);
+  try { const r = await api("/api/files/action", {action, id}); fileSay(r.message, r.ok); } catch (e) { fileSay(e.message); }
+  loadFiles();
+}
+function fileButtons(f, group) {
+  const ask = (key, text, go) => el("div", {}, el("div", {}, text), el("button", {className: "danger", onclick: go}, "Yes, move to Recycle Bin"), el("button", {onclick: () => { asking = ""; drawFiles(); }}, "Cancel"));
+  const cloud = /\\onedrive/i.test(f.path) ? " OneDrive will remove it from your other devices too." : "";
+  if (asking === "one" + f.id) return ask("one", "Move this file to the Recycle Bin?" + cloud, () => fileAct("recycle", f.id));
+  if (asking === "keep" + f.id) return ask("keep", `Keep this copy and move the other ${group.files.length - 1} to the Recycle Bin?` + (group.files.some(i => /\\onedrive/i.test(fileState.items[i].path)) ? " Copies in OneDrive are removed from your other devices too." : ""), () => fileAct("keep", f.id));
+  return el("div", {}, el("button", {onclick: () => fileAct("open", f.id)}, "Open folder"),
+    group ? el("button", {onclick: () => { asking = "keep" + f.id; drawFiles(); }}, "Keep only this") : null,
+    f.why ? el("div", {className: "path"}, f.why) : el("button", {className: "danger", onclick: () => { asking = "one" + f.id; drawFiles(); }}, "Recycle"));
+}
+function drawFiles() {
+  if (!fileState) { loadFiles(); return; }
+  const s = fileState, dup = $("fileKind").value === "dup", q = $("fileSearch").value.toLowerCase();
+  if (!$("place").children.length) $("place").replaceChildren(...s.places.map(p => el("option", {value: p.path}, p.name)));
+  $("find").disabled = s.running; $("findStop").hidden = !s.running;
+  const waste = s.groups.reduce((n, g) => n + g.size * (g.files.length - 1), 0);
+  $("findState").textContent = s.message ? `${s.message}${s.finished ? ` ${s.finished}. ${s.large.length} large files. ${s.groupCount} sets of duplicates, about ${gb(waste)} in extra copies.${s.skipped ? ` ${s.skipped} items could not be read.` : ""}` : ""}` : "Choose where to search, then select Find files.";
+  const [by, way] = fileSort, cols = {File: f => f.name, "What it is": f => f.what, Size: f => f.size, Changed: f => f.changed};
+  $("fileHead").replaceChildren(el("tr", {}, ...Object.keys(cols).map(c => sortHead(c, by, way, d => { fileSort = [c, d]; drawFiles(); }, c === "Size" || c === "Changed")), el("th", {scope: "col"}, "Actions")));
+  const row = (f, g) => el("tr", {}, el("td", {}, el("strong", {}, f.name), el("div", {className: "path"}, f.path)), el("td", {}, f.what), el("td", {className: "num"}, gb(f.size)), el("td", {}, f.changed), el("td", {className: "act"}, fileButtons(f, g)));
+  const match = f => !q || f.path.toLowerCase().includes(q), out = [];
+  if (!dup) out.push(...sortRows(s.large.map(i => s.items[i]).filter(match), cols[by], way).map(f => row(f)));
+  else {
+    const first = g => s.items[g.files[0]];
+    const key = by === "Size" ? g => g.size * (g.files.length - 1) : g => cols[by](first(g));
+    for (const g of sortRows(s.groups.filter(g => g.files.some(i => match(s.items[i]))), key, way)) {
+      const k = "dup|" + g.id, isOpen = opened.has(k);
+      const b = el("button", {onclick: () => { isOpen ? opened.delete(k) : opened.add(k); drawFiles(); }}, first(g).name, el("small", {}, `${g.files.length} copies of ${gb(g.size)} each. Removing the extras frees ${gb(g.size * (g.files.length - 1))}`));
+      b.setAttribute("aria-expanded", isOpen);
+      out.push(el("tr", {className: "group"}, el("td", {colSpan: 5}, b)));
+      if (isOpen) out.push(...g.files.map(i => row(s.items[i], g)));
+    }
+  }
+  $("fileRows").replaceChildren(...(out.length ? out : [el("tr", {}, el("td", {colSpan: 5, className: "empty"}, s.running ? "Searching…" : s.finished ? "Nothing found." : "No search yet."))]));
+}
+$("fileKind").onchange = $("fileSearch").oninput = () => { asking = ""; drawFiles(); };
+$("find").onclick = async () => { fileSay(""); try { const r = await api("/api/files/start", {place: $("place").value}); if (!r.ok) fileSay(r.message); } catch (e) { fail(e); } loadFiles(); };
+$("findStop").onclick = async () => { try { await api("/api/files/stop", {}); } catch (e) { fail(e); } loadFiles(); };
+setInterval(() => { if (tab === "files" && fileState && fileState.running && !stopped) loadFiles(); }, 1500);
+$("autostart").onchange = async e => {
+  const want = e.target.checked;
+  try { const r = await api("/api/autostart", {on: want}); e.target.checked = r.on; if (r.on !== want) $("updated").textContent = "Windows did not allow that change."; }
+  catch (x) { e.target.checked = !want; fail(x); }
+};
+$("rescan").onclick = async () => { try { await api("/api/rescan", {}); $("updated").textContent = "Checking again…"; } catch (e) { fail(e); } };
+$("quit").onclick = async () => {
+  if (!confirm("Stop monitoring this PC? You can start it again by opening PC Watch.")) return;
+  try { await api("/api/quit", {}); stopped = true; $("updated").textContent = "Stopped. Nothing is being monitored. You can close this window."; } catch (e) { fail(e); }
+};
+</script>
+<script src="/tools.js"></script>
+</body>
+</html>

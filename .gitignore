@@ -1,0 +1,5 @@
+# Private data about this PC. Never publish it.
+data/
+# The .exe is published under Releases
+release/
+__pycache__/
