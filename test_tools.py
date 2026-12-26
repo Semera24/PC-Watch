@@ -11,6 +11,8 @@ import actions
 import boost
 import cleaner
 import diskmap
+import health
+import server
 import uninstaller
 import winproc
 
@@ -188,6 +190,79 @@ class Map(Base):
         self.assertEqual([k["name"] for k in m.view(str(self.root / "a"))["node"]["kids"]], ["big", "b"])
         with self.assertRaises(actions.Refused):
             m.open(r"C:\Windows\notepad.exe")
+
+
+
+class Limits(Base):
+    def make(self, close, ram):
+        self.swap(server, "DATA", self.root)
+        m = server.Monitor()
+        m.alert = lambda text: self.said.append(text)
+        self.said, self.ended = [], []
+        self.swap(actions, "perform", lambda a, i, *_: self.ended.append((a, i["name"])))
+        self.path = r"C:\Apps\a.exe"
+        self.fill_ram(m, ram)
+        self.id = server.make_id("file", self.path)
+        m.set_limit(self.id, 1, close)
+        return m
+
+    def fill_ram(self, m, ram):
+        m.fast = {"procs": [{"pid": 1, "ppid": 0, "name": "a.exe", "path": self.path, "cmd": "", "started": "2026-01-01 00:00:00", "ram": ram}], "conns": [], "dns": []}
+        m.link()
+
+    def test_warns_once_after_two_checks_then_again_after_recovery(self):
+        m = self.make(False, 2 * 2**30)
+        m.check_limits()
+        self.assertEqual(self.said, [])
+        for _ in range(4):
+            m.check_limits()
+        self.assertEqual((len(self.said), self.ended), (1, []))
+        self.fill_ram(m, MB), m.check_limits()
+        self.fill_ram(m, 2 * 2**30), m.check_limits(), m.check_limits()
+        self.assertEqual(len(self.said), 2)
+
+    def test_closes_only_above_the_limit(self):
+        m = self.make(True, MB)
+        m.check_limits(), m.check_limits()
+        self.assertEqual(self.ended, [])
+        self.fill_ram(m, 2 * 2**30), m.check_limits(), m.check_limits()
+        self.assertEqual(self.ended, [("end", "a.exe")])
+        m.set_limit(self.id, 0, False)
+        self.assertEqual(m.limits, {})
+
+    def test_windows_and_bad_numbers_are_refused(self):
+        m = self.make(True, MB)
+        for item, gb in ((self.id, -1), (self.id, float("nan")), ("gone", 1)):
+            with self.assertRaises(actions.Refused):
+                m.set_limit(item, gb, True)
+        self.path = os.path.join(os.environ["SystemRoot"], "explorer.exe")
+        self.fill_ram(m, MB)
+        with self.assertRaises(actions.Refused):
+            m.set_limit(server.make_id("file", self.path), 1, True)
+
+
+class Health(Base):
+    GOOD = dict(findings=[], security={"defender": {"realtime": True, "full": time.strftime("%Y-%m-%d")}}, memory={"ram": 100, "ramUsed": 50, "commit": 100, "commitUsed": 50},
+                disks=[{"name": "C:", "total": 100, "free": 50}], startup_on=3, hardware={"temperatures": [], "battery": None, "disks": [{"name": "x", "health": "Healthy"}], "days": 1})
+
+    def test_healthy_pc_is_100_and_each_problem_costs_points(self):
+        self.assertEqual(health.score(**self.GOOD), {"score": 100, "issues": []})
+        warning = {"level": "high", "trusted": False, "title": "Bad"}
+        for change in ({"findings": [warning]}, {"disks": [{"name": "C:", "total": 100, "free": 3}]}, {"startup_on": 11}, {"security": {"defender": {"realtime": True, "full": ""}}},
+                       {"hardware": self.GOOD["hardware"] | {"disks": [{"name": "x", "health": "Warning"}]}}):
+            self.assertLess(health.score(**self.GOOD | change)["score"], 100, change)
+        self.assertEqual(health.score(**self.GOOD | {"findings": [warning | {"trusted": True}]})["score"], 100)
+        self.assertGreaterEqual(health.score(**self.GOOD | {"findings": [warning] * 9})["score"], 0)
+
+    def test_unusable_sensors_are_left_out(self):
+        zones = [{"name": r"\_TZ.PCHZ", "k10": 2732}, {"name": r"\_TZ.CPUZ", "k10": 3602}, {"name": "x", "k10": None}]
+        self.assertEqual([(t["name"], t["degrees"]) for t in health.temperatures(zones)], [("Processor", 87)])
+
+    def test_one_short_peak_is_not_hot(self):
+        cool, peak = [{"name": "CPUZ", "k10": 3400}], [{"name": "CPUZ", "k10": 3750}]
+        for before, issues in (([cool] * 5 + [peak], 0), ([peak] * 6, 1)):
+            hardware = self.GOOD["hardware"] | {"temperatures": health.temperatures(peak, before)}
+            self.assertEqual(len(health.score(**self.GOOD | {"hardware": hardware})["issues"]), issues)
 
 
 if __name__ == "__main__":

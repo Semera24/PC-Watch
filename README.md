@@ -12,6 +12,7 @@ The app is not signed, so Windows may show "Windows protected your PC". Select *
 
 | Tool | What you can do |
 |---|---|
+| Health | See a score out of 100, what lowers it, and the temperature, battery and disk condition |
 | Clean up | Remove temporary files, browser caches, developer caches, old project builds and Android virtual phones |
 | Boost | Close the background apps you choose, and open them again afterwards |
 | Disk map | See which folders fill the disk |
@@ -19,11 +20,13 @@ The app is not signed, so Windows may show "Windows protected your PC". Select *
 | Apps and memory | See what uses RAM; pause, stop, restart or run apps |
 | Auto-start | Choose what starts with Windows |
 | Large and duplicate files | Find big files and exact copies |
+| Small window and limits | Keep RAM and processor use in view, and warn about or close an app that uses too much RAM |
 | Security | Look for common signs of malware, and check the antivirus and firewall |
 | Internet connections, Open ports | See which programs use the network |
 
 ## Good to know
 
+- **Ctrl+Alt+W** shows and hides the small window. The shield icon near the clock opens PC Watch; right-click it for quick actions.
 - **Clean up deletes for good.** It shows a list and sizes, and asks before it deletes anything. Other tools move files to the Recycle Bin.
 - PC Watch works alongside your antivirus and does not replace it.
 - It has no account, no ads and no tracking, and it does not send your data anywhere. "Search the web" opens Bing with the program's name, only when you select it.

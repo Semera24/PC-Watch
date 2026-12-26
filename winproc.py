@@ -127,3 +127,52 @@ def recycle(path):
     code = shell32.SHFileOperationW(ctypes.byref(op))
     if code or op.aborted or os.path.exists(path):
         raise OSError(f"The file was not moved (code {code}). It may be open in another program.")
+
+
+kernel32.GetSystemTimes.argtypes = [ctypes.POINTER(wintypes.FILETIME)] * 3
+
+
+def cpu_ticks():
+    """(idle, total) processor time so far. The difference between two calls gives the load."""
+    idle, kernel, user = (wintypes.FILETIME() for _ in range(3))
+    kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
+    i, k, u = ((t.dwHighDateTime << 32) + t.dwLowDateTime for t in (idle, kernel, user))
+    return i, k + u
+
+
+class PowerStatus(ctypes.Structure):
+    _fields_ = [("plugged", ctypes.c_ubyte), ("flags", ctypes.c_ubyte), ("percent", ctypes.c_ubyte), ("saver", ctypes.c_ubyte),
+                ("seconds", wintypes.DWORD), ("full", wintypes.DWORD)]
+
+
+def power():
+    """Charge and charger, or None when this PC has no battery."""
+    p = PowerStatus()
+    if not kernel32.GetSystemPowerStatus(ctypes.byref(p)) or p.flags & 128 or p.percent > 100:
+        return None
+    return {"percent": p.percent, "plugged": p.plugged == 1, "charging": bool(p.flags & 8), "minutes": 0 if p.seconds == 0xFFFFFFFF else p.seconds // 60}
+
+
+user32.SetForegroundWindow.argtypes = user32.IsIconic.argtypes = [wintypes.HWND]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+
+
+def focus_window(title, class_name):
+    """Bring an open window to the front. Returns False when there is none."""
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        text, kind = ctypes.create_unicode_buffer(200), ctypes.create_unicode_buffer(64)
+        user32.GetWindowTextW(wintypes.HWND(hwnd), text, 200)
+        user32.GetClassNameW(wintypes.HWND(hwnd), kind, 64)
+        if text.value == title and kind.value == class_name and user32.IsWindowVisible(wintypes.HWND(hwnd)):
+            found.append(hwnd)
+        return not found
+
+    user32.EnumWindows(visit, 0)
+    if found:
+        if user32.IsIconic(found[0]):
+            user32.ShowWindow(found[0], 9)
+        user32.SetForegroundWindow(found[0])
+    return bool(found)

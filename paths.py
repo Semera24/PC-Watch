@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 FROZEN = bool(getattr(sys, "frozen", False))
 HERE = Path(__file__).resolve().parent                    # the app's own files (a temporary folder for the .exe)
 EXE = sys.executable if FROZEN else ""                    # the .exe the user started

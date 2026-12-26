@@ -4,6 +4,7 @@ Uses only the Python standard library. It listens on 127.0.0.1 only and sends
 nothing to the internet. It changes something only when the user picks an
 action in the window (see actions.py).
 """
+import ctypes
 import hashlib
 import hmac
 import ipaddress
@@ -24,8 +25,10 @@ from pathlib import Path
 import actions
 import boost
 import cleaner
+import desktop
 import diskmap
 import files
+import health
 import knowledge
 import uninstaller
 import winproc
@@ -163,6 +166,9 @@ class Monitor:
         self.old_modes = load("service_modes.json", {})
         self.items, self.blocked = {}, set()
         self.rules = load("rules.json", {})
+        self.limits, self.over, self.warned = load("limits.json", {}), {}, set()
+        self.heat = []
+        self.desktop, self.goto, self.quick = None, {"tab": "", "at": 0}, (None, None)
         self.paused = load("paused.json", [])
         self.idle_since, self.cpu_last = {}, {}
         self.finder = files.Finder()
@@ -253,6 +259,7 @@ class Monitor:
                 self.check_signatures(self.fast_worker, [p["path"] for p in data["procs"]])
                 with self.lock:
                     self.fast, self.fast_at = data, time.time()
+                    self.heat = (self.heat + [data.get("heat")])[-6:]   # about one minute
                     for d in data["dns"]:
                         self.dns[d["ip"]] = d["name"]
                     self.failures.pop("fast", None)
@@ -260,6 +267,9 @@ class Monitor:
                     self.watch_fast()
                 self.evaluate()
                 self.close_idle()
+                self.check_limits()
+                if self.desktop and self.desktop.mini.visible:
+                    self.snapshot()   # keeps its temperature and score fresh
             except Exception as e:  # keep monitoring, and show the failure in the window
                 self.failures["fast"] = f"Program and network check failed: {e}"
             time.sleep(FAST_EVERY)
@@ -315,6 +325,78 @@ class Monitor:
                     self.log("Closed for you", f'{item["title"]} had no window open, so PC Watch closed it.', item["path"])
             except (actions.Refused, OSError, subprocess.SubprocessError) as e:
                 self.failures["idle"] = f'Could not close {item["title"]}: {e}'
+
+    def check_limits(self):
+        """Warn about, or close, apps that use more RAM than the user allows. Two checks in a row must agree."""
+        if not self.limits:
+            return
+        self.snapshot()
+        due = []
+        with self.lock:
+            for item_id, limit in self.limits.items():
+                item = self.items.get(item_id)
+                if not item or not item.get("running") or item["ram"] <= limit["gb"] * 2**30:
+                    self.over.pop(item_id, None)
+                    self.warned.discard(item_id)
+                    continue
+                self.over[item_id] = self.over.get(item_id, 0) + 1
+                if self.over[item_id] >= 2 and item_id not in self.warned:
+                    self.warned.add(item_id)
+                    due.append((dict(item), limit))
+        for item, limit in due:
+            text = f'{item["title"]} used {item["ram"] / 2**30:.1f} GB of RAM. Your limit is {limit["gb"]:g} GB.'
+            if limit["close"]:
+                try:
+                    actions.perform("end", item)
+                    text += " PC Watch closed it."
+                except (actions.Refused, OSError, subprocess.SubprocessError) as e:
+                    text += f" PC Watch could not close it: {e}"
+            with self.lock:
+                self.log("RAM limit", text, item["path"])
+            self.alert(text)
+
+    def set_limit(self, item_id, gb, close):
+        """Set, change or (with 0) remove a RAM limit."""
+        if not gb:
+            with self.lock:
+                self.limits.pop(item_id, None)
+                self.over.pop(item_id, None)
+                save("limits.json", self.limits)
+            return "Limit removed."
+        item = self.fresh_items().get(item_id)
+        if not item or item["type"] != "program":
+            raise actions.Refused("This app is gone. It may have closed.")
+        reason = actions.blocked_reason("end", item | {"running": True})
+        if reason:
+            raise actions.Refused(reason)
+        if not 0.1 <= gb <= 1024:
+            raise actions.Refused("Choose a limit of at least 0.1 GB.")
+        with self.lock:
+            self.limits[item_id] = {"path": item["path"], "name": item["title"], "gb": round(gb, 1), "close": close}
+            self.over.pop(item_id, None)
+            self.warned.discard(item_id)
+            save("limits.json", self.limits)
+        return f'PC Watch will {"close" if close else "warn you about"} {item["title"]} when it uses more than {round(gb, 1):g} GB of RAM.'
+
+    def quick_info(self):
+        """Temperature and health score for the small window."""
+        return self.quick
+
+    def quick_boost(self):
+        """Boost from the tray icon or the small window: (sentence, worked)."""
+        try:
+            return (self.boost.finish(True) if self.boost.at else self.boost.start()), True
+        except actions.Refused as e:
+            return str(e), False
+
+    def hardware(self, graphics=False):
+        boot = self.slow.get("boot", "")
+        try:
+            days = (time.time() - time.mktime(time.strptime(boot, "%Y-%m-%d %H:%M"))) / 86400
+        except ValueError:
+            days = 0
+        return {"temperatures": (health.graphics() if graphics else []) + health.temperatures(self.fast.get("heat"), self.heat), "battery": health.battery(winproc.power(), self.slow.get("battery") or {}),
+                "disks": self.slow.get("drives", []), "days": days, "boot": boot}
 
     def link(self):
         procs = {p["pid"]: p for p in self.fast["procs"]}
@@ -472,7 +554,10 @@ class Monitor:
 
     def alert(self, text):
         try:
-            self.slow_worker.ask(op="notify", text=text[:250])
+            if self.desktop:
+                self.desktop.tray.say(text)
+            else:
+                self.slow_worker.ask(op="notify", text=text[:250])
         except Exception as e:
             self.failures["alert"] = f"Could not show a Windows notification: {e}"
 
@@ -530,7 +615,7 @@ class Monitor:
                     shortcuts[k] = s
             alive = {(p["pid"], p["started"]) for p in self.fast.get("procs", [])}
             self.paused = [t for t in self.paused if not self.fast_at or (t["pid"], t["started"]) in alive]
-            known = {r["path"].lower(): r["path"] for r in self.rules.values()} | {k: s["path"] for k, s in shortcuts.items()}
+            known = {r["path"].lower(): r["path"] for r in [*self.rules.values(), *self.limits.values()]} | {k: s["path"] for k, s in shortcuts.items()}
             for k, path in known.items():
                 if k not in programs and os.path.isfile(path):
                     programs[k] = {"id": make_id("file", k), "type": "program", "name": os.path.basename(path), "path": path, "count": 0, "net": 0,
@@ -543,6 +628,8 @@ class Monitor:
                 g["link"] = s["link"] if s and not s["args"] else ""
                 g["paused"] = [t for t in self.paused if (t["pid"], t["started"]) in mine]
                 g["needed"] = g["id"] in self.rules
+                g["limit"] = self.limits.get(g["id"])
+                g["limitBlocked"] = actions.blocked_reason("end", g | {"running": True})
                 g["launchable"] = bool(g["link"] or g["needed"] or g["window"] or g["parent"].lower() == "explorer.exe")
                 g["risky"] = self.sig(g["path"])["status"] in BAD_SIG or (
                     self.sig(g["path"])["status"] != "Valid" and any(d in k for d in RISKY_DIRS))
@@ -581,9 +668,13 @@ class Monitor:
                                                          "running": self.is_running(programs, f["path"])})
                     out["item"] = fid
                 findings.append(out)
+            memory, disks, hardware, ready = winproc.memory(), winproc.disks(), self.hardware(), bool(self.fast_at and self.slow_at)
+            starts = sum(s["enabled"] and s["kind"] == "Startup" for s in startup)
+            score = health.score(findings, self.slow.get("security", {}), memory, disks, starts, hardware) if ready else None
+            self.quick = (hardware["temperatures"][0]["degrees"] if hardware["temperatures"] else None, score and score["score"])
             return {
-                "autostart": starts_with_windows(), "memory": winproc.memory(), "disks": winproc.disks(),
-                "ready": bool(self.fast_at and self.slow_at), "fastAt": self.fast_at, "slowAt": self.slow_at, "now": time.time(),
+                "autostart": starts_with_windows(), "memory": memory, "disks": disks, "hardware": hardware, "health": score, "goto": self.goto, "limits": self.limits,
+                "ready": ready, "fastAt": self.fast_at, "slowAt": self.slow_at, "now": time.time(),
                 "findings": findings, "programs": [p["id"] for p in programs.values()], "startup": [s["id"] for s in startup],
                 "items": {k: {a: b for a, b in v.items() if a != "targets"} for k, v in self.items.items()}, "conns": conns,
                 "security": self.slow.get("security", {}), "events": self.events[::-1][:500],
@@ -674,6 +765,22 @@ class Monitor:
             elif op == "windows":
                 os.startfile("ms-settings:appsfeatures")
             view = self.uninstaller.snapshot
+        elif name == "health":
+            if op == "security":
+                os.startfile("windowsdefender:")
+            return {"hardware": self.hardware(graphics=True)}
+        elif name == "quick":
+            if op == "limit":
+                try:
+                    gb = float(body.get("gb") or 0)
+                except (TypeError, ValueError):
+                    raise actions.Refused("Type the limit as a number, for example 2.")
+                message = self.set_limit(item, gb, body.get("close") is True)
+            elif op == "mini" and self.desktop:
+                self.desktop.set_mini(body.get("on") is True)
+            elif op == "hotkey" and self.desktop:
+                message = self.desktop.set_hotkey(str(body.get("key") or ""))
+            view = self.desktop.snapshot if self.desktop else dict
         elif name == "map":
             path = str(body.get("path") or "")
             if op == "start":
@@ -839,8 +946,11 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def open_window(token):
-    url = f"http://127.0.0.1:{PORT}/#{token}"
+def open_window(token, tab=""):
+    """Show the open window, or open a new one."""
+    if winproc.focus_window("PC Watch", "Chrome_WidgetWin_1"):
+        return
+    url = f"http://127.0.0.1:{PORT}/#{token}" + (f"|{tab}" if tab else "")
     for base in ("ProgramFiles(x86)", "ProgramFiles"):
         edge = Path(os.environ.get(base, "")) / "Microsoft/Edge/Application/msedge.exe"
         if edge.is_file():
@@ -889,7 +999,6 @@ def set_start_with_windows(on):
 
 
 def show_error(text):
-    import ctypes
     ctypes.windll.user32.MessageBoxW(None, text, "PC Watch", 0x10)
 
 
@@ -910,12 +1019,30 @@ def main():
             open_window(token)
         return
     save("session.json", {"token": TOKEN})
-    Handler.monitor = Monitor()
+    Handler.monitor = monitor = Monitor()
+
+    def show_window(tab=""):
+        monitor.goto = {"tab": tab, "at": time.time()}
+        open_window(TOKEN, tab)
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)   # sharp text in the small window
+    except (AttributeError, OSError):
+        pass
+    try:
+        monitor.desktop = desktop.Desktop(HERE / "icon.ico", monitor, show_window, server.shutdown, load, save)
+    except Exception as e:
+        monitor.failures["desktop"] = f"The icon near the clock could not start: {e}"
     threading.Thread(target=Handler.monitor.fast_loop, daemon=True).start()
     threading.Thread(target=Handler.monitor.slow_loop, daemon=True).start()
     if show:
-        open_window(TOKEN)
+        show_window()
     server.serve_forever()
+    if monitor.desktop:
+        monitor.desktop.tray.close()
+    for worker in (monitor.fast_worker, monitor.slow_worker):
+        if worker.proc:
+            worker.proc.kill()
+    os._exit(0)   # the small window has its own thread, which cannot be ended politely from here
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@
 <main>
 <h2 id="title"></h2>
 <section id="home" hidden></section>
+<section id="health" hidden></section>
+<section id="quick" hidden></section>
 <section id="clean" hidden></section>
 <section id="boost" hidden></section>
 <section id="uninstall" hidden></section>
@@ -45,8 +47,8 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-if (location.hash.length > 1) { sessionStorage.token = location.hash.slice(1); history.replaceState(null, "", "/"); }
-let state = null, tab = "home", stopped = false;
+let state = null, tab = "home", stopped = false, lastGoto = null;
+if (location.hash.length > 1) { const [key, page] = location.hash.slice(1).split("|"); sessionStorage.token = key; if (page) tab = page; history.replaceState(null, "", "/"); }
 
 // Everything from the PC is inserted as text, never as HTML.
 function el(tag, props = {}, ...kids) {
@@ -56,7 +58,7 @@ function el(tag, props = {}, ...kids) {
 }
 async function api(path, body) {
   const r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-Token": sessionStorage.token || ""}, body: body && JSON.stringify(body)});
-  if (r.status === 403) throw new Error("This window is out of date. Close it and open PC Watch again.");
+  if (r.status === 403) { document.title = "PC Watch (old window)"; throw new Error("This window is out of date. Close it and open PC Watch again."); }
   if (!r.ok) throw new Error("PC Watch returned an error.");
   return r.json();
 }
@@ -69,7 +71,7 @@ const what = x => el("div", {}, x.purpose, x.note ? el("div", {className: "mynot
 const act = x => x.id && state.items[x.id] ? el("button", {onclick: () => openPanel(x.id)}, "Actions") : null;
 const warnings = () => state.findings.filter(f => !f.trusted && f.level === "high").length;
 const gb = n => n > 0 && n < 2 ** 20 ? "Under 1 MB" : n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1) + " GB" : Math.round(n / 2 ** 20) + " MB";
-const stateTag = x => el("div", {}, el("span", {className: "tag " + ({"Window open": "good", Paused: "check", "In background": "plain"}[x.state] || "")}, x.state), x.needed ? el("div", {className: "path"}, "Only when needed") : null);
+const stateTag = x => el("div", {}, el("span", {className: "tag " + ({"Window open": "good", Paused: "check", "In background": "plain"}[x.state] || "")}, x.state), x.needed ? el("div", {className: "path"}, "Only when needed") : null, x.limit ? el("div", {className: "path"}, `Limit ${x.limit.gb} GB`) : null);
 const appCell = x => el("div", {}, el("strong", {}, x.title), x.blocked ? el("span", {className: "tag check"}, "Network blocked") : null, el("div", {className: "path oneline", title: x.path}, x.path || "Path hidden by Windows"));
 function appButtons(x) {
   const quick = [["run", "Run"], ["resume", "Resume"], ["pause", "Pause"], ["restart", "Restart"], ["end", "Stop"]].filter(([a]) => !x.can[a]);
@@ -152,7 +154,7 @@ function drawPanel(confirming) {
     el("p", {className: "path"}, x.path || "Path hidden by Windows"), el("div", {}, "Made by: ", signer(x)),
     el("h3", {}, "Your note"), note,
     el("div", {className: "rowbtn"}, el("button", {className: "main", onclick: () => saveNote(note.value)}, x.note ? "Save changes" : "Add note"), x.note ? el("button", {onclick: () => saveNote("")}, "Delete note") : null),
-    el("h3", {}, "Actions"), ...usable.map(line),
+    limitBox(x), el("h3", {}, "Actions"), ...usable.map(line),
     el("div", {className: "do"}, el("button", {onclick: () => window.open("https://www.bing.com/search?q=" + encodeURIComponent(x.name + " what is it"), "_blank", "noopener,noreferrer")}, "Search the web"), el("div", {}, "Sends only the name to Bing.")),
     x.path ? el("div", {className: "do"}, el("button", {onclick: async () => { try { await navigator.clipboard.writeText(x.path); say("Path copied.", true); } catch { say("Could not copy the path."); } }}, "Copy path"), el("div", {}, "Copies where the file is.")) : null,
     blocked.length ? el("details", {}, el("summary", {}, "Actions not available for this item"), ...blocked.map(a => el("p", {className: "note"}, el("strong", {}, DO[a][0] + ": "), x.can[a]))) : null);
@@ -279,7 +281,11 @@ async function refresh(quiet) {
     const age = Math.round(state.now - state.fastAt);
     $("updated").textContent = !state.fastAt ? "First check is running…" : age > 90 ? `Warning: last successful check was ${age} seconds ago` : `Monitoring. Last check ${age} seconds ago`;
     $("autostart").checked = state.autostart;
-    if (!quiet && !$("panel").open && !String(getSelection())) TOOLS[tab] && tab !== "home" && tab !== "boost" ? countWarnings() : draw();   // do not disturb text being copied
+    // The icon near the clock can ask this window to show a page.
+    if (lastGoto !== null && state.goto.at !== lastGoto && state.goto.tab) { lastGoto = state.goto.at; $("panel").close(); go(state.goto.tab); return; }
+    if (lastGoto === null && data[tab] === null) load(tab);   // a window can open straight on a tool
+    lastGoto = state.goto.at;
+    if (!quiet && !$("panel").open && !String(getSelection())) TOOLS[tab] && !["home", "boost", "health"].includes(tab) ? countWarnings() : draw();   // do not disturb text being copied
   } catch (e) { fail(e); }
 }
 $("search").oninput = draw;

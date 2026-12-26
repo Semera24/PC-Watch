@@ -34,7 +34,9 @@ function Get-FastData {
             [ordered]@{ name = $_.Entry; ip = $_.Data }
         }
     })
-    @{ procs = $procs; conns = $conns; dns = $dns }
+    # Some PCs have no such sensors, so a failure here is not a problem to report.
+    $heat = @(try { Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation | ForEach-Object { @{ name = $_.Name; k10 = $_.HighPrecisionTemperature } } } catch { })
+    @{ procs = $procs; conns = $conns; dns = $dns; heat = $heat }
 }
 
 function Test-StartupOn($hive, $sub, $name) {
@@ -43,6 +45,23 @@ function Test-StartupOn($hive, $sub, $name) {
     if (-not (Test-Path $k)) { return $true }
     $v = (Get-Item $k).GetValue($name)
     -not ($v -is [byte[]] -and $v.Length -gt 0 -and ($v[0] -band 1))
+}
+
+function Get-Battery {
+    if ($null -ne $script:battery) { return $script:battery }
+    $b = @{}
+    if (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) {
+        $f = Join-Path ([IO.Path]::GetTempPath()) ('pcwatch-battery-' + [Guid]::NewGuid().ToString('N') + '.xml')
+        try {
+            # Windows' own battery report is the only place that shows the size when new without administrator rights.
+            & "$env:SystemRoot\System32\powercfg.exe" /batteryreport /xml /output $f | Out-Null
+            $x = [xml](Get-Content -LiteralPath $f -Raw)
+            $one = @($x.BatteryReport.Batteries.Battery)[0]
+            $b = @{ design = [int64]$one.DesignCapacity; full = [int64]$one.FullChargeCapacity; cycles = [int]$one.CycleCount }
+        } catch { } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    }
+    $script:battery = $b
+    $b
 }
 
 function Get-SlowData {
@@ -145,7 +164,11 @@ function Get-SlowData {
             }
         }
     })
-    @{ startup = $startup; security = $sec; blocked = $blocked; apps = $apps }
+    $drives = @(Invoke-Check 'Disk health' {
+        Get-PhysicalDisk | ForEach-Object { @{ name = $_.FriendlyName; type = [string]$_.MediaType; health = [string]$_.HealthStatus; size = $_.Size } }
+    })
+    $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('yyyy-MM-dd HH:mm')
+    @{ startup = $startup; security = $sec; blocked = $blocked; apps = $apps; drives = $drives; battery = (Get-Battery); boot = $boot }
 }
 
 function Get-Signatures($paths) {

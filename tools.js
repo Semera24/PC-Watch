@@ -2,15 +2,16 @@
 // Side menu, Home, and the Phase 1 tools: Clean up, Boost, Uninstall, Disk map.
 // It uses the helpers in dashboard.html, which loads first.
 const ICONS = {
+  health: "M3 12h4l2-6 4 12 3-8 1 2h4", quick: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4",
   home: "M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z", clean: "M14 4l6 6M12 6l6 6-7 8H7l-3-3v-3zM8 12l5 5",
   boost: "M13 3L5 14h6l-1 7 9-12h-6z", map: "M4 4h9v16H4zM13 4h7v7h-7zM13 11h7v9h-7z", uninstall: "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M11 11v5M13 11v5",
   programs: "M4 5h16v11H4zM9 20h6M12 16v4", startup: "M12 4v8M7.5 7a7 7 0 1 0 9 0", files: "M9 8V4h7l4 4v9h-5M4 8h7l4 4v8H4z",
   overview: "M12 3l8 3c0 7-2 12-8 15-6-3-8-8-8-15zM9 12l2 2 4-4", network: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18",
   ports: "M6 11h12v9H6zM9 11V8a3 3 0 0 1 6 0", activity: "M5 6h14M5 12h14M5 18h9"};
-const TINT = {home: "blue", clean: "aqua", boost: "orange", map: "violet", uninstall: "pink", programs: "blue", startup: "yellow", files: "green", overview: "red", network: "aqua", ports: "violet", activity: "gray"};
-const TOOLS = {home: {label: "Home", draw: drawHome}, clean: {label: "Clean up", draw: drawClean}, boost: {label: "Boost", draw: drawBoost},
+const TINT = {health: "green", quick: "gray", home: "blue", clean: "aqua", boost: "orange", map: "violet", uninstall: "pink", programs: "blue", startup: "yellow", files: "green", overview: "red", network: "aqua", ports: "violet", activity: "gray"};
+const TOOLS = {home: {label: "Home", draw: drawHome}, health: {label: "Health", draw: drawHealth}, quick: {label: "Small window and limits", draw: drawQuick}, clean: {label: "Clean up", draw: drawClean}, boost: {label: "Boost", draw: drawBoost},
   map: {label: "Disk map", draw: drawMap}, uninstall: {label: "Uninstall apps", draw: drawUninstall}};
-const MENU = [["", ["home"]], ["Clean and speed up", ["clean", "boost", "map", "uninstall"]], ["Control", ["programs", "startup", "files"]], ["Protect", ["overview", "network", "ports", "activity"]]];
+const MENU = [["", ["home", "health"]], ["Clean and speed up", ["clean", "boost", "map", "uninstall"]], ["Control", ["programs", "startup", "files", "quick"]], ["Protect", ["overview", "network", "ports", "activity"]]];
 
 function svg(tag, attrs, ...kids) {
   const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -32,8 +33,8 @@ function go(name) {
 }
 
 // ---- talking to the server ----
-const data = {clean: null, boost: null, uninstall: null, map: null};
-const said = {clean: null, boost: null, uninstall: null, map: null};
+const data = {health: null, quick: null, clean: null, boost: null, uninstall: null, map: null};
+const said = {health: null, quick: null, clean: null, boost: null, uninstall: null, map: null};
 const waiting = {};
 async function ask(tool, body) {
   try {
@@ -52,6 +53,8 @@ async function load(tool, body = {}) {
   return ok;
 }
 const busyNow = tool => data[tool] && (data[tool].busy || data[tool].running);
+setInterval(() => { if (!stopped && tab === "health") load("health"); }, 10000);
+addEventListener("focus", () => refresh());
 setInterval(() => { if (!stopped && data[tab] && busyNow(tab)) load(tab); }, 1000);
 function sayBox(tool) { const s = said[tool]; return s ? el("div", {className: "saybox " + (s.ok ? "good" : "check"), role: "status"}, s.text) : null; }
 const hero = (tool, title, text, ...buttons) => tint(el("div", {className: "hero"}, el("div", {}, el("strong", {}, title), text), ...buttons), TINT[tool]);
@@ -74,16 +77,62 @@ function drawHome(box) {
   const running = items(state.programs).filter(p => p.running), back = running.filter(p => p.state === "In background" && !["Part of Windows", "Details hidden by Windows"].includes(p.category));
   const top = sortRows(running, p => p.ram, -1).slice(0, 5);
   fill(box, s,
-    el("div", {className: "rings"}, ring("Memory (RAM)", m.ramUsed, m.ram, "blue", `${gb(m.ramUsed)} of ${gb(m.ram)}`),
+    el("div", {className: "rings"}, state.health ? scoreRing() : null, ring("Memory (RAM)", m.ramUsed, m.ram, "blue", `${gb(m.ramUsed)} of ${gb(m.ram)}`),
       state.disks.map((d, i) => ring(`Disk ${d.name}`, d.total - d.free, d.total, ["orange", "aqua"][i % 2], `${gb(d.free)} free of ${gb(d.total)}`))),
-    el("div", {className: "tiles"}, tile("clean", "Clean up", "Free space by removing leftovers"), tile("boost", "Boost", "Close background apps you do not need now"),
+    el("div", {className: "tiles"}, tile("health", "Health", state.health ? state.health.issues.length ? plural(state.health.issues.length, "thing") + " to improve" : "Nothing to improve" : "Checking…"), tile("clean", "Clean up", "Free space by removing leftovers"), tile("boost", "Boost", "Close background apps you do not need now"),
       tile("map", "Disk map", "See which folders fill the disk"), tile("uninstall", "Uninstall apps", "Remove apps and what they leave"),
-      tile("programs", "Apps and memory", `${plural(back.length, "app")} in the background`), tile("overview", "Security", n ? plural(n, "warning") : "Warnings, firewall and antivirus")),
+      tile("quick", "Small window and limits", "Keep RAM in view, and limit greedy apps"), tile("programs", "Apps and memory", `${plural(back.length, "app")} in the background`), tile("overview", "Security", n ? plural(n, "warning") : "Warnings, firewall and antivirus")),
     el("h3", {}, "Using the most memory now"),
     el("div", {className: "panel"}, top.map(p => {
       const i = el("i"); i.style.width = p.ram / (top[0].ram || 1) * 100 + "%";
       return focusKey(tint(el("button", {className: "top", title: p.purpose, onclick: () => openPanel(p.id)}, el("span", {}, p.title), el("div", {className: "bar"}, i), el("b", {}, gb(p.ram))), "blue"), "top" + p.id);
     })));
+}
+
+// ---- Health ----
+function scoreRing() {
+  const s = state.health.score, r = ring("Health", s, 100, s >= 80 ? "green" : s >= 60 ? "yellow" : "red", s >= 80 ? "Good" : s >= 60 ? "Could be better" : "Needs attention");
+  r.className = "ring"; r.querySelector("text").textContent = s; r.querySelectorAll("small")[1]?.remove(); return r;
+}
+function drawHealth(box) {
+  const h = state.health, w = (data.health || state).hardware;
+  if (!h) { fill(box, el("p", {className: "note"}, "First check is running. This can take a minute or two.")); return; }
+  const card = (title, value, text, warn) => el("div", {}, el("span", {}, title), el("strong", {className: warn ? "tag high" : ""}, value), text ? el("span", {}, text) : null);
+  const b = w.battery, facts = [
+    ...w.temperatures.filter(t => t.known).map(t => card(t.name + " temperature", t.degrees + " °C", t.name === "Battery" ? "" : t.degrees >= 95 ? "Very hot" : t.degrees >= 85 ? "Hot. Normal during heavy work" : "Normal", t.degrees >= (t.name === "Battery" ? 50 : 95))),
+    b ? card("Battery charge", b.percent + "%", b.charging ? "Charging" : b.plugged ? "Plugged in" : b.minutes ? `About ${Math.floor(b.minutes / 60)} h ${b.minutes % 60} min left` : "On battery") : null,
+    b && b.health !== null ? card("Battery condition", b.health + "% of new", b.cycles ? `Charged ${b.cycles} times` : "", b.health < 60) : null,
+    ...w.disks.map(d => card(`Disk: ${d.name}`, d.health === "Healthy" ? "Healthy" : d.health || "Unknown", `${d.type === "Unspecified" ? "Disk" : d.type}, ${gb(d.size)}`, !["Healthy", "Unknown", ""].includes(d.health))),
+    w.boot ? card("PC on since", w.boot, w.days >= 1 ? plural(Math.floor(w.days), "day") : "Less than a day") : null].filter(Boolean);
+  const fix = i => i.fix && focusKey(el("button", {className: "main", onclick: () => i.fix === "win:security" ? load("health", {op: "security"}) : go(i.fix)}, i.label), "fix" + i.title);
+  fill(box, el("div", {className: "rings"}, scoreRing(), el("p", {className: "note"}, "The score starts at 100. Each thing below takes points away, and shows how to win them back. It covers what PC Watch can measure, not everything about this PC.")),
+    el("div", {className: "panel"}, el("h3", {}, h.issues.length ? "What you can improve" : "Nothing to improve now"), ...h.issues.map(i => el("div", {className: "issue"}, el("b", {}, `−${i.points}`), el("div", {}, el("strong", {}, i.title), el("small", {}, i.why)), fix(i) || null))),
+    el("h3", {}, "Temperature, battery and disk"), el("div", {className: "facts"}, ...facts),
+    el("p", {className: "note"}, w.temperatures.length ? "Temperatures come from sensors chosen by the PC maker, so other programs may show slightly different numbers." : "This PC does not share its temperature with apps."));
+}
+
+// ---- Small window, shortcut and RAM limits ----
+async function quickDo(body) { said.quick = null; const ok = await ask("quick", body); await refresh(true); if (tab === "quick") draw(); return ok; }
+function drawQuick(box) {
+  const s = data.quick; if (!s) return;
+  const limits = Object.entries(state.limits);
+  const key = focusKey(el("select", {onchange: e => quickDo({op: "hotkey", key: e.target.value})}, ...(s.hotkeys || []).map(k => el("option", {value: k, selected: k === s.hotkey}, k))), "hotkey"); key.setAttribute("aria-label", "Keyboard shortcut");
+  fill(box, hero("quick", s.mini ? "The small window is on" : "Small window", `It stays on top of other apps and shows RAM, processor, temperature and health. Drag it where you like.${s.miniError ? " It could not start: " + s.miniError : ""}`,
+      focusKey(el("button", {className: "main big", disabled: !!s.miniError, onclick: () => quickDo({op: "mini", on: !s.mini})}, s.mini ? "Hide it" : "Show it"), "mini")),
+    sayBox("quick"),
+    tint(el("div", {className: "panel"}, el("h3", {}, "Keyboard shortcut"), el("div", {className: "issue"}, el("div", {}, "Shows or hides the small window from any app.", s.keyOk === false ? el("small", {className: "warn"}, "Another program already uses this shortcut. Choose a different one.") : null), key)), "blue"),
+    tint(el("div", {className: "panel"}, el("h3", {}, "Icon near the clock"), el("div", {className: "issue"}, el("div", {}, "Click the shield to open PC Watch. Right-click it for Boost, Clean up and Health. If you do not see it, select the small arrow near the clock."))), "aqua"),
+    tint(el("div", {className: "panel"}, el("h3", {}, "RAM limits"), ...(limits.length ? limits.map(([id, l]) => el("div", {className: "issue"}, el("div", {}, el("strong", {}, l.name), el("small", {}, `${l.close ? "Close it" : "Warn me"} above ${l.gb} GB of RAM${state.items[id] && state.items[id].running ? `. It uses ${gb(state.items[id].ram)} now.` : ". Not running now."}`)),
+      state.items[id] ? focusKey(el("button", {onclick: () => openPanel(id)}, "Change"), "change" + id) : null, focusKey(el("button", {onclick: () => quickDo({op: "limit", id, gb: 0})}, "Remove"), "remove" + id)))
+      : [el("div", {className: "empty"}, "No limits yet. Open Apps and memory, select More next to an app, and set its RAM limit there.")]), el("div", {className: "empty"}, el("button", {onclick: () => go("programs")}, "Choose an app"))), "orange"));
+}
+function limitBox(x) {
+  if (x.type !== "program" || x.limitBlocked) return null;
+  const l = x.limit, size = el("input", {type: "number", min: .1, step: .5, value: l ? l.gb : Math.max(1, Math.ceil(x.ram / 2 ** 30 * 2)), id: "limitSize"}), what = el("select", {id: "limitWhat"}, el("option", {value: "warn"}, "Warn me"), el("option", {value: "close", selected: !!(l && l.close)}, "Close the app"));
+  size.setAttribute("aria-label", "RAM limit in GB"); what.setAttribute("aria-label", "What to do above the limit");
+  const save = async n => { const ok = await ask("quick", {op: "limit", id: x.id, gb: n, close: what.value === "close"}); await refresh(true); drawPanel(); say(said.quick.text, ok); said.quick = null; };
+  return el("div", {}, el("h3", {}, "RAM limit"), el("div", {className: "limit"}, "Above", size, "GB:", what, el("button", {className: "main", onclick: () => save(size.value)}, l ? "Save limit" : "Set limit"), l ? el("button", {onclick: () => save(0)}, "Remove limit") : null),
+    el("p", {className: "note"}, "If you choose Close the app, any work not saved in it is lost. PC Watch acts after about 20 seconds above the limit."));
 }
 
 // ---- Clean up ----
